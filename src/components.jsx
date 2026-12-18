@@ -1,5 +1,5 @@
 // src/components.jsx
-import { useEffect, useState } from "react";
+import { useEffect, useState, useMemo } from "react";
 import { Icon } from "./icons";
 import { uid } from "./lib";
 
@@ -405,6 +405,402 @@ export function WorkoutNotesModal({ workoutName, entries, onClose }) {
   );
 }
 
+/* ---------------------- Enhanced SVG progress chart ---------------------- */
+const RANGE_OPTIONS = [
+  { key: "all", label: "All" },
+  { key: "4w", label: "4W" },
+  { key: "12w", label: "12W" },
+  { key: "6m", label: "6M" },
+  { key: "1y", label: "1Y" },
+  { key: "custom", label: "Custom" },
+];
+
+function rangeStart(key) {
+  const now = new Date();
+  const d = new Date(now);
+  switch (key) {
+    case "4w": d.setDate(d.getDate() - 28); return d;
+    case "12w": d.setDate(d.getDate() - 84); return d;
+    case "6m": d.setMonth(d.getMonth() - 6); return d;
+    case "1y": d.setFullYear(d.getFullYear() - 1); return d;
+    default: return null;
+  }
+}
+
+function ExerciseProgressChart({ entries }) {
+  const [rangeKey, setRangeKey] = useState("all");
+  const [customFrom, setCustomFrom] = useState("");
+  const [customTo, setCustomTo] = useState("");
+  const [hoverIdx, setHoverIdx] = useState(null);
+
+  // 1) Build one data point per session (heaviest set by estimated 1RM)
+  const allPoints = useMemo(
+    () =>
+      entries
+        .map((entry) => {
+          const best = entry.sets.reduce(
+            (acc, s) => {
+              const w = parseFloat(s.weight) || 0;
+              const r = parseFloat(s.reps) || 0;
+              if (w <= 0 || r <= 0) return acc;
+              const e1rm = w * (1 + r / 30);
+              return e1rm > acc.e1rm ? { e1rm, weight: w, reps: r } : acc;
+            },
+            { e1rm: 0, weight: 0, reps: 0 }
+          );
+          const volume = entry.sets.reduce((sum, s) => {
+            const w = parseFloat(s.weight) || 0;
+            const r = parseFloat(s.reps) || 0;
+            return sum + w * r;
+          }, 0);
+          return {
+            date: new Date(entry.date),
+            e1rm: best.e1rm,
+            weight: best.weight,
+            reps: best.reps,
+            volume,
+          };
+        })
+        .filter((p) => p.e1rm > 0)
+        .sort((a, b) => a.date - b.date),
+    [entries]
+  );
+
+  // 2) Apply the selected time frame
+  const points = useMemo(() => {
+    if (rangeKey === "custom") {
+      const from = customFrom ? new Date(customFrom + "T00:00:00") : null;
+      const to = customTo ? new Date(customTo + "T23:59:59") : null;
+      return allPoints.filter(
+        (p) => (!from || p.date >= from) && (!to || p.date <= to)
+      );
+    }
+    const start = rangeStart(rangeKey);
+    return start ? allPoints.filter((p) => p.date >= start) : allPoints;
+  }, [allPoints, rangeKey, customFrom, customTo]);
+
+  // 3) Summary stats
+  const stats = useMemo(() => {
+    if (points.length === 0) return null;
+    const best = points.reduce((a, p) => (p.e1rm > a.e1rm ? p : a), points[0]);
+    const first = points[0];
+    const last = points[points.length - 1];
+    const trendPct =
+      first.e1rm > 0 ? ((last.e1rm - first.e1rm) / first.e1rm) * 100 : 0;
+    const totalVolume = points.reduce((s, p) => s + p.volume, 0);
+    return { best, trendPct, totalVolume, first, last };
+  }, [points]);
+
+  if (allPoints.length < 2) {
+    return (
+      <div className="faint small" style={{ margin: "0 0 12px" }}>
+        {allPoints.length === 1
+          ? "Log one more session to see a progress trend."
+          : "No weighted sets logged yet — add weight to see a trend."}
+      </div>
+    );
+  }
+
+  // Chart geometry
+  const W = 620;
+  const H = 220;
+  const pad = { top: 16, right: 18, bottom: 28, left: 40 };
+  const plotW = W - pad.left - pad.right;
+  const plotH = H - pad.top - pad.bottom;
+
+  const values = points.map((p) => p.e1rm);
+  const volumes = points.map((p) => p.volume);
+  const minV = Math.min(...values);
+  const maxV = Math.max(...values);
+  const range = maxV - minV || 1;
+  const yMin = minV - range * 0.12;
+  const yMax = maxV + range * 0.12;
+  const maxVol = Math.max(...volumes, 1);
+
+  const n = points.length;
+  const x = (i) => (n === 1 ? pad.left + plotW / 2 : pad.left + (i / (n - 1)) * plotW);
+  const y = (v) => pad.top + plotH - ((v - yMin) / (yMax - yMin)) * plotH;
+
+  // Smooth-ish line using quadratic midpoints
+  const linePath = points
+    .map((p, i) => {
+      if (i === 0) return `M ${x(0)} ${y(p.e1rm)}`;
+      const prevX = x(i - 1);
+      const prevY = y(points[i - 1].e1rm);
+      const curX = x(i);
+      const curY = y(p.e1rm);
+      const midX = (prevX + curX) / 2;
+      return `Q ${prevX} ${prevY} ${midX} ${(prevY + curY) / 2} T ${curX} ${curY}`;
+    })
+    .join(" ");
+  const areaPath = `${linePath} L ${x(n - 1)} ${pad.top + plotH} L ${x(0)} ${pad.top + plotH} Z`;
+
+  // Y grid ticks
+  const gridLines = 4;
+  const yTicks = Array.from(
+    { length: gridLines + 1 },
+    (_, i) => yMin + ((yMax - yMin) * i) / gridLines
+  );
+
+  // X date labels (up to ~6, evenly spaced)
+  const maxLabels = 6;
+  const labelStep = Math.max(1, Math.ceil(n / maxLabels));
+  const xLabelIdxs = points
+    .map((_, i) => i)
+    .filter((i) => i % labelStep === 0 || i === n - 1);
+
+  // PR index (max e1RM)
+  const prIdx = values.indexOf(maxV);
+
+  const hover = hoverIdx != null ? points[hoverIdx] : null;
+
+  return (
+    <div style={{ margin: "0 0 14px" }}>
+      {/* Time-frame selector */}
+      <div className="row wrap" style={{ gap: 6, marginBottom: 8 }}>
+        {RANGE_OPTIONS.map((opt) => (
+          <button
+            key={opt.key}
+            className={
+              "btn btn-sm " + (rangeKey === opt.key ? "btn-primary" : "btn-ghost")
+            }
+            onClick={() => setRangeKey(opt.key)}
+          >
+            {opt.label}
+          </button>
+        ))}
+      </div>
+      {rangeKey === "custom" && (
+        <div className="row wrap" style={{ gap: 8, marginBottom: 8 }}>
+          <label className="faint small">
+            From{" "}
+            <input
+              className="input"
+              type="date"
+              style={{ width: 150 }}
+              value={customFrom}
+              onChange={(e) => setCustomFrom(e.target.value)}
+            />
+          </label>
+          <label className="faint small">
+            To{" "}
+            <input
+              className="input"
+              type="date"
+              style={{ width: 150 }}
+              value={customTo}
+              onChange={(e) => setCustomTo(e.target.value)}
+            />
+          </label>
+        </div>
+      )}
+
+      {/* Summary stats */}
+      {stats && (
+        <div
+          className="row wrap"
+          style={{ gap: 6, marginBottom: 8, alignItems: "center" }}
+        >
+          <span className="chip chip-blue">{points.length} sessions</span>
+          <span className="chip chip-amber">
+            Best e1RM {Math.round(stats.best.e1rm)} lb
+          </span>
+          <span className="chip chip-blue">
+            Vol {Math.round(stats.totalVolume).toLocaleString()} lb
+          </span>
+          <span
+            className="chip"
+            style={{
+              background:
+                stats.trendPct >= 0
+                  ? "rgba(80,220,140,0.15)"
+                  : "rgba(255,90,90,0.15)",
+              color: stats.trendPct >= 0 ? "var(--green, #4ade80)" : "var(--red, #f87171)",
+            }}
+          >
+            {stats.trendPct >= 0 ? "▲" : "▼"} {Math.abs(stats.trendPct).toFixed(1)}%
+          </span>
+        </div>
+      )}
+
+      {points.length < 2 ? (
+        <div className="faint small" style={{ padding: "16px 0" }}>
+          Not enough sessions in this time frame to draw a trend.
+        </div>
+      ) : (
+        <>
+          <div className="label" style={{ marginBottom: 4 }}>
+            Estimated 1RM (lb) — line · volume (bar) · best set dot
+          </div>
+          <svg
+            viewBox={`0 0 ${W} ${H}`}
+            style={{ width: "100%", height: "auto", display: "block", userSelect: "none" }}
+            role="img"
+            aria-label="Progress chart of estimated one-rep max and volume over time"
+            onMouseLeave={() => setHoverIdx(null)}
+          >
+            <defs>
+              <linearGradient id="exChartFill" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor="var(--blue)" stopOpacity="0.35" />
+                <stop offset="100%" stopColor="var(--blue)" stopOpacity="0" />
+              </linearGradient>
+            </defs>
+
+            {/* horizontal grid + y labels */}
+            {yTicks.map((v, i) => (
+              <g key={i}>
+                <line
+                  x1={pad.left}
+                  x2={W - pad.right}
+                  y1={y(v)}
+                  y2={y(v)}
+                  stroke="var(--border, #2a2a35)"
+                  strokeWidth="1"
+                  strokeDasharray="3 4"
+                />
+                <text
+                  x={pad.left - 6}
+                  y={y(v) + 4}
+                  textAnchor="end"
+                  fontSize="10"
+                  fill="var(--muted, #888)"
+                >
+                  {Math.round(v)}
+                </text>
+              </g>
+            ))}
+
+            {/* volume bars (bottom 30% of plot) */}
+            {points.map((p, i) => {
+              const bw = Math.max(3, plotW / n - 2);
+              const bh = (p.volume / maxVol) * (plotH * 0.28);
+              return (
+                <rect
+                  key={i}
+                  x={x(i) - bw / 2}
+                  y={pad.top + plotH - bh}
+                  width={bw}
+                  height={bh}
+                  fill="var(--violet, #8b5cf6)"
+                  opacity="0.18"
+                />
+              );
+            })}
+
+            {/* area + line */}
+            <path d={areaPath} fill="url(#exChartFill)" />
+            <path
+              d={linePath}
+              fill="none"
+              stroke="var(--blue)"
+              strokeWidth="2.2"
+              strokeLinejoin="round"
+              strokeLinecap="round"
+            />
+
+            {/* x-axis date labels */}
+            {xLabelIdxs.map((i) => (
+              <text
+                key={i}
+                x={x(i)}
+                y={H - 8}
+                textAnchor="middle"
+                fontSize="9"
+                fill="var(--muted, #888)"
+              >
+                {points[i].date.toLocaleDateString(undefined, {
+                  month: "short",
+                  day: "numeric",
+                })}
+              </text>
+            ))}
+
+            {/* PR marker */}
+            {points.map((p, i) => (
+              <g key={i}>
+                {i === prIdx ? (
+                  <circle
+                    cx={x(i)}
+                    cy={y(p.e1rm)}
+                    r="5"
+                    fill="var(--amber, #f59e0b)"
+                    stroke="var(--bg, #111)"
+                    strokeWidth="1.5"
+                  />
+                ) : (
+                  <circle
+                    cx={x(i)}
+                    cy={y(p.e1rm)}
+                    r="3"
+                    fill="var(--blue)"
+                  />
+                )}
+              </g>
+            ))}
+
+            {/* hover crosshair + dots */}
+            {hoverIdx != null && (
+              <g>
+                <line
+                  x1={x(hoverIdx)}
+                  x2={x(hoverIdx)}
+                  y1={pad.top}
+                  y2={pad.top + plotH}
+                  stroke="var(--muted, #888)"
+                  strokeWidth="1"
+                  strokeDasharray="2 3"
+                />
+                <circle
+                  cx={x(hoverIdx)}
+                  cy={y(points[hoverIdx].e1rm)}
+                  r="5"
+                  fill="var(--blue)"
+                  stroke="var(--bg, #111)"
+                  strokeWidth="1.5"
+                />
+              </g>
+            )}
+
+            {/* invisible hit areas for hover */}
+            {points.map((_, i) => (
+              <rect
+                key={i}
+                x={x(i) - plotW / n / 2}
+                y={pad.top}
+                width={plotW / n}
+                height={plotH}
+                fill="transparent"
+                onMouseEnter={() => setHoverIdx(i)}
+              />
+            ))}
+          </svg>
+
+          {/* Floating tooltip (HTML, positioned below chart for simplicity) */}
+          {hover && (
+            <div
+              className="small"
+              style={{
+                marginTop: 6,
+                padding: "6px 10px",
+                borderRadius: 8,
+                background: "var(--panel, #1a1a22)",
+                border: "1px solid var(--border, #2a2a35)",
+                display: "inline-block",
+              }}
+            >
+              <b>{hover.date.toLocaleDateString()}</b> — {hover.weight} lb ×{" "}
+              {hover.reps} · e1RM{" "}
+              <b style={{ color: "var(--blue)" }}>{Math.round(hover.e1rm)} lb</b> ·
+              Vol {Math.round(hover.volume).toLocaleString()} lb
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+
 export function ExerciseHistoryModal({ exerciseName, entries, onClose }) {
   useEffect(() => {
     const onKey = (e) => {
@@ -441,30 +837,33 @@ export function ExerciseHistoryModal({ exerciseName, entries, onClose }) {
             <p>No past sessions for this exercise yet.</p>
           </div>
         ) : (
-          <div style={{ maxHeight: "60vh", overflowY: "auto" }}>
-            {entries.map((entry) => (
-              <div key={entry.sessionId} className="history-entry">
-                <div className="row between" style={{ marginBottom: 6 }}>
-                  <div style={{ fontWeight: 800 }}>{entry.workoutName || "Workout"}</div>
-                  <div className="row" style={{ gap: 6 }}>
-                    <span className="chip chip-blue">
-                      #{entry.position} of {entry.totalExercises}
-                    </span>
-                    <span className="faint small">{new Date(entry.date).toLocaleString()}</span>
+          <>
+            <ExerciseProgressChart entries={entries} />
+            <div style={{ maxHeight: "50vh", overflowY: "auto" }}>
+              {entries.map((entry) => (
+                <div key={entry.sessionId} className="history-entry">
+                  <div className="row between" style={{ marginBottom: 6 }}>
+                    <div style={{ fontWeight: 800 }}>{entry.workoutName || "Workout"}</div>
+                    <div className="row" style={{ gap: 6 }}>
+                      <span className="chip chip-blue">
+                        #{entry.position} of {entry.totalExercises}
+                      </span>
+                      <span className="faint small">{new Date(entry.date).toLocaleString()}</span>
+                    </div>
                   </div>
+                  {entry.sets.map((s, i) => (
+                    <div key={i} className="small muted" style={{ marginTop: 2 }}>
+                      <span className="chip chip-amber" style={{ minWidth: 44, justifyContent: "center", marginRight: 8 }}>
+                        Set {i + 1}
+                      </span>
+                      {s.weight ? `${s.weight} lb × ${s.reps}` : `${s.reps} reps`}
+                      {s.notes ? `  —  ${s.notes}` : ""}
+                    </div>
+                  ))}
                 </div>
-                {entry.sets.map((s, i) => (
-                  <div key={i} className="small muted" style={{ marginTop: 2 }}>
-                    <span className="chip chip-amber" style={{ minWidth: 44, justifyContent: "center", marginRight: 8 }}>
-                      Set {i + 1}
-                    </span>
-                    {s.weight ? `${s.weight} lb × ${s.reps}` : `${s.reps} reps`}
-                    {s.notes ? `  —  ${s.notes}` : ""}
-                  </div>
-                ))}
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          </>
         )}
       </div>
     </div>

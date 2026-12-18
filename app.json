@@ -1,5 +1,7 @@
 {
   "expo": {
+    "name": "IronLog",
+    "slug": "ironlog",
     "owner": "nuvio306-org",
     "extra": {
       "eas": {
